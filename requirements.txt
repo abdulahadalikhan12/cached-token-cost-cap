@@ -1,0 +1,2 @@
+dunetrace==0.6.1
+anthropic>=2.25

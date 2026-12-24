@@ -1,0 +1,322 @@
+diff --git a/packages/sdk-py/dunetrace/auto.py b/packages/sdk-py/dunetrace/auto.py
+index 5828d44..f39aa76 100644
+--- a/packages/sdk-py/dunetrace/auto.py
++++ b/packages/sdk-py/dunetrace/auto.py
+@@ -240,6 +240,8 @@ def _http_run():
+ def _new_stream_acc() -> dict:
+     return {
+         "prompt_tokens": 0,
++        "cache_read_tokens": 0,
++        "cache_write_tokens": 0,
+         "completion_tokens": 0,
+         "text": [],
+         "finish_reason": "",
+@@ -284,6 +286,8 @@ def _emit_stream_response(run, acc: dict, t0: float, call_index: Optional[int] =
+     run.llm_responded(
+         completion_tokens=completion,
+         prompt_tokens=acc["prompt_tokens"],
++        cache_read_tokens=acc["cache_read_tokens"],
++        cache_write_tokens=acc["cache_write_tokens"],
+         latency_ms=int((time.monotonic() - t0) * 1000),
+         # A stream that died mid-flight must not be reported as a clean "stop":
+         # EmptyLlmResponseDetector keys on finish_reason == "stop" with zero
+@@ -1114,13 +1118,28 @@ def _patch_anthropic(
+     logger.debug("anthropic auto-instrumented")
+ 
+ 
++def _anthropic_prompt_usage(usage) -> dict:
++    """Prompt token counts from an Anthropic usage block.
++
++    Anthropic's ``input_tokens`` covers only what follows the last cache
++    breakpoint. The size of the prompt is that plus the cache reads and writes,
++    which is what every other provider reports as its prompt count."""
++    read = getattr(usage, "cache_read_input_tokens", 0) or 0
++    write = getattr(usage, "cache_creation_input_tokens", 0) or 0
++    return {
++        "prompt_tokens": (getattr(usage, "input_tokens", 0) or 0) + read + write,
++        "cache_read_tokens": read,
++        "cache_write_tokens": write,
++    }
++
++
+ def _emit_anthropic_response(run, resp, t0: float) -> None:
+     usage = getattr(resp, "usage", None)
+     comp_toks = getattr(usage, "output_tokens", 0) or 0
+     # Anthropic names it input_tokens, not prompt_tokens. Exact count from the
+     # response, overriding llm_called's chars//4 estimate. llm_responded ignores
+     # a falsy value, so a response without usage keeps the estimate.
+-    prompt_toks = getattr(usage, "input_tokens", 0) or 0
++    prompt_usage = _anthropic_prompt_usage(usage)
+     latency_ms = int((time.monotonic() - t0) * 1000)
+     # Same rule as OpenAI: a missing stop_reason is an unreadable shape, not an
+     # "end_turn". Sentinel-free getattr so an absent attribute is distinguishable
+@@ -1130,7 +1149,7 @@ def _emit_anthropic_response(run, resp, t0: float) -> None:
+     degraded = _degraded_marker("anthropic", resp) if (finish is None or text is None) else None
+     run.llm_responded(
+         completion_tokens=comp_toks,
+-        prompt_tokens=prompt_toks,
++        **prompt_usage,
+         latency_ms=latency_ms,
+         finish_reason=finish,
+         output=text,
+@@ -1169,7 +1188,7 @@ def _anthropic_stream_collector(acc: dict, event) -> None:
+     if etype == "message_start":
+         usage = getattr(getattr(event, "message", None), "usage", None)
+         if usage is not None:
+-            acc["prompt_tokens"] = getattr(usage, "input_tokens", 0) or acc["prompt_tokens"]
++            acc.update({k: v for k, v in _anthropic_prompt_usage(usage).items() if v})
+     elif etype == "content_block_delta":
+         text = getattr(getattr(event, "delta", None), "text", None)
+         if text:
+@@ -1226,7 +1245,7 @@ async def _anthropic_stream_afinalize(inner, acc: dict) -> None:
+ def _anthropic_apply_final(message, acc: dict) -> None:
+     usage = getattr(message, "usage", None)
+     if usage is not None:
+-        acc["prompt_tokens"] = getattr(usage, "input_tokens", 0) or acc["prompt_tokens"]
++        acc.update({k: v for k, v in _anthropic_prompt_usage(usage).items() if v})
+         acc["completion_tokens"] = getattr(usage, "output_tokens", 0) or 0
+     text = _anthropic_content(message)
+     if text:
+diff --git a/packages/sdk-py/dunetrace/models.py b/packages/sdk-py/dunetrace/models.py
+index f283d0e..3b12914 100644
+--- a/packages/sdk-py/dunetrace/models.py
++++ b/packages/sdk-py/dunetrace/models.py
+@@ -141,6 +141,11 @@ class LlmCall:
+     # default: a fabricated ("", "stop") pair is indistinguishable from a real
+     # empty response and fires EMPTY_LLM_RESPONSE on every run.
+     instrumentation_degraded: Optional[str] = None
++    # The part of prompt_tokens served from / written to a provider prompt cache.
++    # Already included in prompt_tokens; kept apart only because they are billed
++    # at different rates (see pricing.estimate_cost).
++    cache_read_tokens: Optional[int] = None
++    cache_write_tokens: Optional[int] = None
+ 
+ 
+ @dataclass
+diff --git a/packages/sdk-py/dunetrace/policies/__init__.py b/packages/sdk-py/dunetrace/policies/__init__.py
+index 522eb28..8284f47 100644
+--- a/packages/sdk-py/dunetrace/policies/__init__.py
++++ b/packages/sdk-py/dunetrace/policies/__init__.py
+@@ -188,6 +188,8 @@ def compute_run_cost(llm_calls: list) -> float:
+             getattr(lc, "model", "") or "",
+             int(getattr(lc, "prompt_tokens", None) or 0),
+             int(getattr(lc, "completion_tokens", None) or 0),
++            cache_read_tokens=int(getattr(lc, "cache_read_tokens", None) or 0),
++            cache_write_tokens=int(getattr(lc, "cache_write_tokens", None) or 0),
+         )
+     return total
+ 
+diff --git a/packages/sdk-py/dunetrace/pricing.py b/packages/sdk-py/dunetrace/pricing.py
+index 7e6fb90..9414991 100644
+--- a/packages/sdk-py/dunetrace/pricing.py
++++ b/packages/sdk-py/dunetrace/pricing.py
+@@ -100,6 +100,11 @@ PRICES: Dict[str, Tuple[float, float]] = {
+ #: Price for a model no key matches.
+ DEFAULT_PRICE: Tuple[float, float] = (1.00, 4.00)
+ 
++#: Anthropic prompt-cache rates as a multiple of the input price: a cache read,
++#: and a 5-minute cache write.
++CACHE_READ_MULTIPLIER = 0.1
++CACHE_WRITE_MULTIPLIER = 1.25
++
+ _VENDOR_PREFIXES = (
+     "openai/",
+     "anthropic/",
+@@ -157,16 +162,29 @@ def estimate_cost(
+     prompt_tokens: int,
+     completion_tokens: int,
+     reasoning_tokens: int = 0,
++    cache_read_tokens: int = 0,
++    cache_write_tokens: int = 0,
+ ) -> float:
+     """Estimated cost in USD. 0.0 when both token counts are zero.
+ 
+     ``reasoning_tokens`` is accepted for callers that track it but not added:
+     providers report reasoning tokens as part of ``completion_tokens``, so
+     adding them again would bill them twice.
++
++    ``cache_read_tokens`` and ``cache_write_tokens`` are the cached part of
++    ``prompt_tokens``, billed at the cache rates instead of the input price.
+     """
+     prompt_tokens = prompt_tokens or 0
+     completion_tokens = completion_tokens or 0
+     if not prompt_tokens and not completion_tokens:
+         return 0.0
+     inp, out = price_per_million(model)
+-    return (prompt_tokens * inp + completion_tokens * out) / 1_000_000
++    cache_read_tokens = cache_read_tokens or 0
++    cache_write_tokens = cache_write_tokens or 0
++    uncached = max(prompt_tokens - cache_read_tokens - cache_write_tokens, 0)
++    billed_input = (
++        uncached
++        + cache_read_tokens * CACHE_READ_MULTIPLIER
++        + cache_write_tokens * CACHE_WRITE_MULTIPLIER
++    )
++    return (billed_input * inp + completion_tokens * out) / 1_000_000
+diff --git a/packages/sdk-py/dunetrace/run_builder.py b/packages/sdk-py/dunetrace/run_builder.py
+index 592d139..e5225ca 100644
+--- a/packages/sdk-py/dunetrace/run_builder.py
++++ b/packages/sdk-py/dunetrace/run_builder.py
+@@ -189,6 +189,8 @@ def build_run_state(events: list[dict]) -> RunState:
+                         step_index=step_index,
+                         timestamp=raw.get("timestamp", 0.0),
+                         instrumentation_degraded=payload.get("instrumentation_degraded"),
++                        cache_read_tokens=payload.get("cache_read_tokens"),
++                        cache_write_tokens=payload.get("cache_write_tokens"),
+                     )
+                 )
+             else:
+@@ -202,6 +204,8 @@ def build_run_state(events: list[dict]) -> RunState:
+                 # tokens for every reasoning model.
+                 call.reasoning_tokens = payload.get("reasoning_tokens")
+                 call.output_text = payload.get("output") or None
++                call.cache_read_tokens = payload.get("cache_read_tokens")
++                call.cache_write_tokens = payload.get("cache_write_tokens")
+                 # prompt_tokens come from llm.called in our SDK. Fall back to
+                 # llm.responded in case a custom SDK puts them there — and the
+                 # streaming patchers deliberately send the exact count here,
+diff --git a/packages/sdk-py/dunetrace/run_context.py b/packages/sdk-py/dunetrace/run_context.py
+index f151e96..0742c1d 100644
+--- a/packages/sdk-py/dunetrace/run_context.py
++++ b/packages/sdk-py/dunetrace/run_context.py
+@@ -443,6 +443,8 @@ class RunContext:
+         error: Optional[str] = None,
+         call_index: Optional[int] = None,
+         instrumentation_degraded: Optional[str] = None,
++        cache_read_tokens: int = 0,
++        cache_write_tokens: int = 0,
+     ) -> None:
+         # output_length defaults to the length of `output`, as the TypeScript
+         # SDK's does. A fixed default of 0 meant every manual caller that
+@@ -496,6 +498,8 @@ class RunContext:
+                 # estimated. Only flipped on a truthy value — a response without
+                 # usage leaves both the estimate and this flag standing.
+                 lc.prompt_tokens_estimated = False
++            lc.cache_read_tokens = cache_read_tokens or None
++            lc.cache_write_tokens = cache_write_tokens or None
+             if instrumentation_degraded:
+                 lc.instrumentation_degraded = instrumentation_degraded
+             self._cost_usd += compute_run_cost([lc])
+@@ -529,6 +533,10 @@ class RunContext:
+             payload["call_id"] = lc.call_id
+         if prompt_tokens:
+             payload["prompt_tokens"] = prompt_tokens
++        if cache_read_tokens:
++            payload["cache_read_tokens"] = cache_read_tokens
++        if cache_write_tokens:
++            payload["cache_write_tokens"] = cache_write_tokens
+         if reasoning_tokens:
+             payload["reasoning_tokens"] = reasoning_tokens
+         if error:
+diff --git a/packages/sdk-py/tests/test_anthropic_prompt_cache.py b/packages/sdk-py/tests/test_anthropic_prompt_cache.py
+new file mode 100644
+index 0000000..5845b92
+--- /dev/null
++++ b/packages/sdk-py/tests/test_anthropic_prompt_cache.py
+@@ -0,0 +1,106 @@
++"""Anthropic's usage.input_tokens leaves out cached tokens. They still count
++towards the size of the prompt, and are billed at the cache rates."""
++
++import types
++
++import pytest
++
++from dunetrace.auto import (
++    _anthropic_apply_final,
++    _anthropic_stream_collector,
++    _emit_anthropic_response,
++    _new_stream_acc,
++)
++from dunetrace.client import Dunetrace
++from dunetrace.detectors import ContextBloatDetector
++from dunetrace.pricing import estimate_cost
++from dunetrace.run_builder import build_run_state
++
++MODEL = "claude-sonnet-4-6"  # $3 in, $15 out per 1M tokens
++
++
++def _usage(uncached, read, write, out=100):
++    return types.SimpleNamespace(
++        input_tokens=uncached,
++        cache_read_input_tokens=read,
++        cache_creation_input_tokens=write,
++        output_tokens=out,
++    )
++
++
++def _message(usage):
++    block = types.SimpleNamespace(type="text", text="ok")
++    return types.SimpleNamespace(content=[block], stop_reason="end_turn", usage=usage)
++
++
++@pytest.fixture
++def dt():
++    client = Dunetrace(endpoint="http://127.0.0.1:9")
++    yield client
++    client.shutdown(timeout=0)
++
++
++def _call(run, usage):
++    run.llm_called(MODEL, prompt_tokens=5)
++    _emit_anthropic_response(run, _message(usage), 0.0)
++
++
++def test_cached_tokens_count_as_prompt_tokens(dt):
++    with dt.run("agent") as run:
++        _call(run, _usage(8, 90_000, 2_000))
++        call = run.state.llm_calls[-1]
++    assert call.prompt_tokens == 92_008
++    assert (call.cache_read_tokens, call.cache_write_tokens) == (90_000, 2_000)
++
++
++def test_cost_uses_the_cache_rates(dt):
++    with dt.run("agent") as run:
++        _call(run, _usage(8, 90_000, 2_000))
++        cost = run._cost_usd
++    expected = (8 * 3 + 90_000 * 0.30 + 2_000 * 3.75 + 100 * 15) / 1e6
++    assert cost == pytest.approx(expected)
++
++
++def test_cost_without_caching_is_unchanged():
++    assert estimate_cost(MODEL, 1_000, 100) == pytest.approx((1_000 * 3 + 100 * 15) / 1e6)
++
++
++def test_context_growth_is_visible_when_the_prompt_is_cached(dt):
++    with dt.run("agent") as run:
++        for size in (5_000, 20_000, 60_000):
++            _call(run, _usage(8, size - 1_000, 1_000))
++        state = run.state
++    assert ContextBloatDetector().on_run_completion(state) is not None
++
++
++def test_stream_events_carry_the_cached_tokens():
++    acc = _new_stream_acc()
++    start = types.SimpleNamespace(usage=_usage(8, 90_000, 2_000))
++    _anthropic_stream_collector(acc, types.SimpleNamespace(type="message_start", message=start))
++    assert acc["prompt_tokens"] == 92_008
++    assert (acc["cache_read_tokens"], acc["cache_write_tokens"]) == (90_000, 2_000)
++
++
++def test_final_stream_message_carries_the_cached_tokens():
++    acc = _new_stream_acc()
++    _anthropic_apply_final(_message(_usage(8, 90_000, 2_000)), acc)
++    assert acc["prompt_tokens"] == 92_008
++
++
++def test_the_server_side_rebuild_keeps_the_cached_tokens():
++    base = {"run_id": "r1", "agent_id": "agent", "agent_version": "1", "timestamp": 1.0}
++    called = {"model": MODEL, "prompt_tokens": 5, "call_id": 1}
++    responded = {
++        "prompt_tokens": 92_008,
++        "cache_read_tokens": 90_000,
++        "cache_write_tokens": 2_000,
++        "call_id": 1,
++    }
++    state = build_run_state(
++        [
++            {**base, "event_type": "llm.called", "step_index": 1, "payload": called},
++            {**base, "event_type": "llm.responded", "step_index": 2, "payload": responded},
++        ]
++    )
++    call = state.llm_calls[0]
++    assert (call.cache_read_tokens, call.cache_write_tokens) == (90_000, 2_000)
