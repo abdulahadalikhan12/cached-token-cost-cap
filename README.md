@@ -36,7 +36,7 @@ PYTHONPATH=dunetrace/packages/sdk-py python repro.py
 
 ## The patch
 
-`patches/python-sdk.patch` counts cache reads and writes as part of the prompt, for normal and streamed responses. It prices them at Anthropic's rates (0.1x and 1.25x of input) and sends them with the event. It adds 7 tests, of which 6 fail without the fix.
+`patches/python-sdk.patch` counts cache reads and writes as part of the prompt, for normal and streamed responses. It prices them at Anthropic's rates (0.1x and 1.25x of input) and sends them with the event. It adds 7 tests, of which 6 fail without the fix. The rest of the SDK's unit tests give the same result with and without it on Windows: 10 fail either way. `tests/test_integrations` was not run.
 
 ## Limits
 
