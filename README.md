@@ -41,10 +41,10 @@ PYTHONPATH=dunetrace/packages/sdk-py python repro.py
 ## Limits
 
 - No real API calls. `fake_messages_api.py` answers the real `anthropic` client with usage numbers shaped as Anthropic documents them.
-- One-hour cache writes (2x) and models with cheaper cache reads are not priced separately.
+- The patch prices every cache read at 0.1x. That is right for Sonnet 4.6, but [Anthropic charges](https://platform.claude.com/docs/en/about-claude/pricing) 0.05x on Opus and Sonnet 5.5/5.6 and 0.025x on Fable and Mythos 5.1/5.2, so it overcounts those. One-hour cache writes (2x) are undercounted.
 - The dashboard's SQL rollups do not use the new fields yet. With only this patch they would price cached tokens at the full input rate, so they need the same change.
 - The TypeScript SDK reads the same single field (`auto.ts`, `run.ts`). That is from reading the code, and it is not patched here.
 
-`patches/` contains lines from Dunetrace, licensed under Apache 2.0.
+`LICENSE` covers my files only; the upstream licence is in `patches/LICENSE`. `patches/` contains lines from Dunetrace, licensed under Apache 2.0.
 
 Independent work, not affiliated with Dunetrace or Anthropic. Written with AI assistance.
